@@ -410,11 +410,16 @@ final class AppStore: ObservableObject {
     private func pruneRetiredQuotas(accountIndex ai: Int, updates: [QuotaUpdate]) {
         guard accounts[ai].service == .claude else { return }
         let returned = Set(updates.map(\.key))
+        // API(Admin 키) 계정에는 구독 윈도우(세션·주간)가 없다 — 0%로 남지 않게 비용 항목만 둔다.
+        if returned.contains(ClaudeConnector.apiCostKey) {
+            accounts[ai].quotas.removeAll { $0.def.apiSynced && !returned.contains($0.def.key) }
+            return
+        }
         let defaults = Set(DefaultQuotas.quotas(for: .claude).map(\.def.key))
         accounts[ai].quotas.removeAll { quota in
             let key = quota.def.key
             guard !defaults.contains(key), quota.def.apiSynced else { return false }
-            let dynamic = key.hasPrefix("seven_day_") || key == "extra_usage"
+            let dynamic = key.hasPrefix("seven_day_") || key == "extra_usage" || key == ClaudeConnector.apiCostKey
             return dynamic && (key.contains("opus") || !returned.contains(key))
         }
     }
@@ -462,7 +467,9 @@ final class AppStore: ObservableObject {
                 accounts[ai].detectedPlanName = nil
             }
             let defaults = DefaultQuotas.quotas(for: accounts[ai].service)
-            for item in defaults where !accounts[ai].quotas.contains(where: { $0.def.key == item.def.key }) {
+            let isAPICostAccount = accounts[ai].quotas.contains { $0.def.key == ClaudeConnector.apiCostKey }
+            for item in defaults where !isAPICostAccount
+                && !accounts[ai].quotas.contains(where: { $0.def.key == item.def.key }) {
                 accounts[ai].quotas.append(item)
             }
             // 주의: 앱 시작 시 키체인을 읽지 않는다 (접근 창 방지).

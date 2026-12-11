@@ -88,6 +88,14 @@ struct ClaudeConnector: QuotaConnector {
             throw ConnectorError.hint(Self.rateLimitHint(until: until))
         }
 
+        // Claude API(Console) 키: 구독 한도가 아니라 이번 달 API 비용을 조회한다.
+        if credential.hasPrefix("sk-ant-admin") {
+            return try await Self.fetchAPICost(adminKey: credential)
+        }
+        if credential.hasPrefix("sk-ant-api") {
+            throw ConnectorError.hint("일반 API 키로는 비용을 조회할 수 없습니다. Claude Console ▸ Settings ▸ Admin keys에서 만든 Admin 키(sk-ant-admin…)를 입력하세요.")
+        }
+
         // claude.ai 웹 세션 쿠키(sessionKey)를 붙여넣은 경우: OAuth 대신 웹 API 사용
         if Self.isWebSession(credential) {
             return try await Self.fetchViaWeb(sessionKey: Self.extractSessionKey(credential))
@@ -716,6 +724,46 @@ struct ClaudeConnector: QuotaConnector {
             throw ConnectorError.schemaChanged("five_hour/seven_day 필드 없음")
         }
         return updates
+    }
+
+    // MARK: - Claude API 비용 (Admin 키)
+
+    static let apiCostKey = "api_cost_month"
+
+    /// 이번 달(UTC) 누적 API 비용을 Usage and Cost Analytics API에서 읽는다.
+    /// 월 지출 상한은 Console 조직용 조회 API가 없어 cap을 보내지 않는다 — 사용자가 계정 설정에서 입력한 값이 유지된다.
+    private static func fetchAPICost(adminKey: String) async throws -> [QuotaUpdate] {
+        var utc = Calendar(identifier: .gregorian)
+        utc.timeZone = TimeZone(identifier: "UTC")!
+        let monthStart = utc.date(from: utc.dateComponents([.year, .month], from: Date()))!
+        var components = URLComponents(string: "https://api.anthropic.com/v1/organizations/analytics/cost")!
+        // group_by가 없으면 기간 전체가 한 행으로 온다.
+        components.queryItems = [URLQueryItem(name: "starting_at", value: ISO8601DateFormatter().string(from: monthStart))]
+        let (data, code) = try await HTTP.get(components.url!, headers: [
+            "x-api-key": adminKey,
+            "anthropic-version": "2026-10-21",
+            "anthropic-beta": "analytics-usage-cost-2026-08-24",
+            "Accept": "application/json",
+        ])
+        switch code {
+        case 200: break
+        case 401, 403:
+            throw ConnectorError.hint("Admin 키가 거부됐습니다(\(code)). 키가 폐기됐거나 조직 관리자 권한이 없습니다.")
+        case 429: throw ConnectorError.rateLimited
+        default: throw ConnectorError.network("HTTP \(code)")
+        }
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let rows = json["data"] as? [[String: Any]] else {
+            throw ConnectorError.schemaChanged("analytics/cost 응답에 data 없음")
+        }
+        // amount는 센트 단위 소수 문자열("41280.000000" = $412.80). 데이터가 아직 없으면 빈 배열 → $0.
+        let cents = rows.reduce(0.0) { sum, row in
+            sum + (Double((row["cost"] as? [String: Any])?["amount"] as? String ?? "") ?? 0)
+        }
+        return [QuotaUpdate(key: apiCostKey, name: "API 비용 (이번 달)",
+                            used: cents.rounded() / 100, cap: nil, unit: "$",
+                            resetsAt: utc.date(byAdding: .month, value: 1, to: monthStart),
+                            planName: "API")]
     }
 
     // MARK: - 웹 세션(sessionKey) 경로
